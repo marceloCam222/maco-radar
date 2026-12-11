@@ -3,7 +3,9 @@
 Maco Explorer – radar SHMÚ pre appku.
 
 Každých 5 minút (GitHub Actions alebo VPS cez cron):
-  1. nájde najnovší HDF5 súbor kompozitu SHMÚ (CAPPI 2 km),
+  1. nájde HDF5 súbory kompozitu SHMÚ (CAPPI 2 km) za posledné 2 hodiny, ktoré ešte nie sú v manifeste
+     (v2, 11. 12. 2026: dopĺňa aj vynechané snímky, takže aj keď GitHub beh na hodinu vynechá,
+     ďalší beh doplní celú hodinu a animácia v appke má vždy čo prehrať),
   2. prečíta odrazivosť (dBZ) cez h5py, vyfarbí ju (pod 10 dBZ priehľadné),
   3. prepočíta obrázok do EPSG:3857 (Web Mercator, ako mapy v telefóne) a uloží ako WebP,
   4. nahrá ho na Cloudflare R2, zmaže obrázky staršie ako 3 hodiny,
@@ -26,6 +28,8 @@ from pyproj import CRS, Transformer
 
 BASE = "https://opendata.shmu.sk/meteorology/weather/radar/composite/skcomp/cappi2km/"
 KEEP_FRAMES = 24          # v manifeste (2 hodiny)
+BACKFILL_H = 2            # koľko hodín dozadu dopĺňať chýbajúce snímky
+MAX_NEW_PER_RUN = 24      # najviac nových snímok v jednom behu (aby beh stihol limit GitHubu)
 DELETE_AFTER_H = 3        # obrázky staršie ako toto sa zmažú
 UA = "MacoExplorerRadar/1.0 (+https://macoexplorer.sk)"
 
@@ -47,20 +51,35 @@ def http_get(url, timeout=30):
         return r.read()
 
 
-def latest_file_url(now=None):
-    """Najnovší súbor v priečinku dnešného (alebo včerajšieho) dňa."""
+def file_time(name):
+    """Čas merania z názvu, napr. T_PANV22_C_LZIB_20261211223500.hdf -> 2026-12-11 22:35 UTC."""
+    m = re.search(r"(\d{12})(\d{2})?\.(?:hdf5?|h5)$", name, re.I)
+    if not m:
+        return None
+    return dt.datetime.strptime(m.group(1), "%Y%m%d%H%M").replace(tzinfo=dt.timezone.utc)
+
+
+def recent_files(now=None, hours=BACKFILL_H):
+    """[(čas, url)] súborov za posledných `hours` hodín, od najstaršieho (dnešný aj včerajší priečinok)."""
     now = now or dt.datetime.now(dt.timezone.utc)
-    for day in (now, now - dt.timedelta(days=1)):
+    cutoff = now - dt.timedelta(hours=hours)
+    out = {}
+    for day in (now - dt.timedelta(days=1), now):
+        if day.date() < cutoff.date():
+            continue
         folder = BASE + day.strftime("%Y%m%d") + "/"
         try:
             html = http_get(folder).decode("utf-8", "replace")
         except Exception as e:  # priečinok ešte nemusí existovať
             print(f"priečinok {folder}: {e}", file=sys.stderr)
             continue
-        names = sorted(set(re.findall(r'href="([^"?/]+\.(?:hdf5?|h5))"', html, re.I)))
-        if names:
-            return folder + names[-1]
-    raise SystemExit("Nenašiel som žiadny HDF5 súbor radaru SHMÚ.")
+        for name in set(re.findall(r'href="([^"?/]+\.(?:hdf5?|h5))"', html, re.I)):
+            t = file_time(name)
+            if t and t >= cutoff:
+                out[t] = folder + name
+    if not out:
+        raise SystemExit("Nenašiel som žiadny HDF5 súbor radaru SHMÚ za posledné hodiny.")
+    return sorted(out.items())
 
 
 def attr(group, name, default=None):
@@ -155,7 +174,7 @@ def to_web_mercator(dbz, crs, x0, y0, xs, ys):
     merc_to_ll = Transformer.from_crs("EPSG:3857", "EPSG:4326", always_xy=True)
     west, south = merc_to_ll.transform(minx, miny)
     east, north = merc_to_ll.transform(maxx, maxy)
-    img = Image.fromarray(colorize(out), "RGBA")
+    img = Image.fromarray(colorize(out))  # RGBA z tvaru (h, w, 4)
     return img, [round(west, 5), round(south, 5), round(east, 5), round(north, 5)]
 
 
@@ -172,9 +191,9 @@ def iso(t):
     return t.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def update_manifest(old, frame, bbox, now):
-    frames = [f for f in (old or {}).get("frames", []) if f.get("time") != frame["time"]]
-    frames.append(frame)
+def update_manifest(old, new_frames, bbox, now):
+    added = {f["time"] for f in new_frames}
+    frames = [f for f in (old or {}).get("frames", []) if f.get("time") not in added] + list(new_frames)
     cutoff = now - dt.timedelta(hours=DELETE_AFTER_H)
     frames = [f for f in frames if dt.datetime.strptime(f["time"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc) >= cutoff]
     frames.sort(key=lambda f: f["time"])
@@ -183,9 +202,25 @@ def update_manifest(old, frame, bbox, now):
         "attribution": "Radarové dáta: SHMÚ OpenData",
         "product": "skcomp cappi2km dBZ",
         "updated": iso(now),
-        "bbox": bbox,
+        "bbox": bbox or (old or {}).get("bbox"),
         "frames": frames[-KEEP_FRAMES:],
     }
+
+
+def render(raw, fmt):
+    dbz, crs, x0, y0, xs, ys, when = read_odim(raw)
+    img, bbox = to_web_mercator(dbz, crs, x0, y0, xs, ys)
+    body = encode(img, fmt)
+    key = f"frames/{when.strftime('%Y%m%d%H%M')}.{fmt}"
+    print(f"čas merania {iso(when)}, obrázok {img.size[0]}×{img.size[1]}, {len(body)//1024} kB, bbox {bbox}")
+    return when, key, body, bbox
+
+
+def missing(files, old):
+    """Súbory, ktorých čas ešte nie je v manifeste; najnovšie najprv, najviac MAX_NEW_PER_RUN."""
+    have = {f.get("time") for f in (old or {}).get("frames", [])}
+    todo = [(t, u) for t, u in files if iso(t) not in have]
+    return sorted(todo, reverse=True)[:MAX_NEW_PER_RUN]
 
 
 def main():
@@ -194,52 +229,63 @@ def main():
     ap.add_argument("--local", help="zapísať do priečinka namiesto R2")
     ap.add_argument("--format", default="webp", choices=["webp", "png"])
     a = ap.parse_args()
-
-    if a.file:
-        raw = open(a.file, "rb").read()
-        print("súbor:", a.file)
-    else:
-        url = latest_file_url()
-        print("sťahujem:", url)
-        raw = http_get(url, timeout=60)
-
-    dbz, crs, x0, y0, xs, ys, when = read_odim(raw)
-    img, bbox = to_web_mercator(dbz, crs, x0, y0, xs, ys)
-    body = encode(img, a.format)
-    key = f"frames/{when.strftime('%Y%m%d%H%M')}.{a.format}"
     now = dt.datetime.now(dt.timezone.utc)
     ctype = "image/webp" if a.format == "webp" else "image/png"
-    print(f"čas merania {iso(when)}, obrázok {img.size[0]}×{img.size[1]}, {len(body)//1024} kB, bbox {bbox}")
 
+    # --- úložisko: lokálny priečinok alebo Cloudflare R2 ---
     if a.local:
         os.makedirs(os.path.join(a.local, "frames"), exist_ok=True)
-        open(os.path.join(a.local, key), "wb").write(body)
         mpath = os.path.join(a.local, "manifest.json")
+        base = os.environ.get("R2_PUBLIC_BASE", "https://radar.example.sk").rstrip("/")
         old = json.load(open(mpath)) if os.path.exists(mpath) else None
-        base = os.environ.get("R2_PUBLIC_BASE", "https://radar.example.sk")
-        m = update_manifest(old, {"time": iso(when), "url": f"{base}/{key}"}, bbox, max(now, when))
-        json.dump(m, open(mpath, "w"), ensure_ascii=False, indent=1)
+        def put(key, body, ct, cc):
+            open(os.path.join(a.local, key), "wb").write(body)
+    else:
+        import boto3
+        s3 = boto3.client(
+            "s3",
+            endpoint_url=f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com",
+            aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+            aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+            region_name="auto",
+        )
+        bucket, base = os.environ["R2_BUCKET"], os.environ["R2_PUBLIC_BASE"].rstrip("/")
+        try:
+            old = json.loads(s3.get_object(Bucket=bucket, Key="manifest.json")["Body"].read())
+        except Exception:
+            old = None
+        def put(key, body, ct, cc):
+            s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType=ct, CacheControl=cc)
+
+    # --- ktoré snímky spracovať ---
+    if a.file:
+        jobs = [(None, a.file)]
+    else:
+        jobs = missing(recent_files(now), old)
+        if not jobs:
+            print("manifest je aktuálny, nič nové")
+    new_frames, bbox, newest = [], None, now
+    for t, src in jobs:
+        try:
+            raw = open(src, "rb").read() if a.file else http_get(src, timeout=60)
+            when, key, body, bbox = render(raw, a.format)
+        except Exception as e:  # jeden pokazený súbor nesmie zastaviť ostatné
+            print(f"preskakujem {src}: {e}", file=sys.stderr)
+            continue
+        put(key, body, ctype, "public, max-age=86400, immutable")
+        new_frames.append({"time": iso(when), "url": f"{base}/{key}"})
+        newest = max(newest, when)
+    if jobs and not new_frames:
+        raise SystemExit("Žiadny snímok sa nepodarilo spracovať.")
+
+    m = update_manifest(old, new_frames, bbox, newest)
+    if new_frames or old is None:
+        body = json.dumps(m, ensure_ascii=False, indent=1 if a.local else None).encode()
+        put("manifest.json", body, "application/json; charset=utf-8", "public, max-age=60")
+    print(f"nových snímok {len(new_frames)}, v manifeste {len(m['frames'])}")
+    if a.local:
         print("zapísané do", a.local)
         return
-
-    import boto3
-    s3 = boto3.client(
-        "s3",
-        endpoint_url=f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com",
-        aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
-        aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
-        region_name="auto",
-    )
-    bucket, base = os.environ["R2_BUCKET"], os.environ["R2_PUBLIC_BASE"].rstrip("/")
-    s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType=ctype,
-                  CacheControl="public, max-age=86400, immutable")
-    try:
-        old = json.loads(s3.get_object(Bucket=bucket, Key="manifest.json")["Body"].read())
-    except Exception:
-        old = None
-    m = update_manifest(old, {"time": iso(when), "url": f"{base}/{key}"}, bbox, max(now, when))
-    s3.put_object(Bucket=bucket, Key="manifest.json", Body=json.dumps(m, ensure_ascii=False).encode(),
-                  ContentType="application/json; charset=utf-8", CacheControl="public, max-age=60")
 
     # upratanie: obrázky staršie ako DELETE_AFTER_H hodín
     cutoff = now - dt.timedelta(hours=DELETE_AFTER_H)
@@ -251,7 +297,7 @@ def main():
                 old_keys.append({"Key": o["Key"]})
     for i in range(0, len(old_keys), 1000):
         s3.delete_objects(Bucket=bucket, Delete={"Objects": old_keys[i:i + 1000]})
-    print(f"nahrané {key}, v manifeste {len(m['frames'])} snímok, zmazaných {len(old_keys)}")
+    print(f"zmazaných starých obrázkov {len(old_keys)}")
 
 
 if __name__ == "__main__":
