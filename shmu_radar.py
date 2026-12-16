@@ -11,6 +11,10 @@ Každých 5 minút (GitHub Actions alebo VPS cez cron):
   4. nahrá ho na Cloudflare R2, zmaže obrázky staršie ako 3 hodiny,
   5. zapíše manifest.json s poslednými 24 snímkami (čas, URL) a ohraničením (bbox).
 
+v3 (15. 12. 2026): server SHMÚ občas na chvíľu neodpovie. Skript to skúsi znova a krátky výpadok neohlási ako
+chybu (ďalší beh o 5 minút snímky doplní). Chybou (e-mail z GitHubu) skončí až vtedy, keď je posledná snímka
+staršia ako ALARM_AFTER_MIN, a potom najviac raz za ALARM_REPEAT_MIN.
+
 Radarové dáta: SHMÚ OpenData (https://opendata.shmu.sk).
 
 Premenné prostredia (v GitHub Actions ako Secrets):
@@ -19,7 +23,7 @@ Premenné prostredia (v GitHub Actions ako Secrets):
 
 Lokálny test bez R2:   python shmu_radar.py --local out/      (alebo --file stiahnuty.hdf)
 """
-import argparse, datetime as dt, io, json, os, re, sys, urllib.request
+import argparse, datetime as dt, io, json, os, re, sys, time, urllib.error, urllib.request
 
 import h5py
 import numpy as np
@@ -31,6 +35,12 @@ KEEP_FRAMES = 24          # v manifeste (2 hodiny)
 BACKFILL_H = 2            # koľko hodín dozadu dopĺňať chýbajúce snímky
 MAX_NEW_PER_RUN = 24      # najviac nových snímok v jednom behu (aby beh stihol limit GitHubu)
 DELETE_AFTER_H = 3        # obrázky staršie ako toto sa zmažú
+TRIES = 3                 # koľkokrát skúsiť server SHMÚ, kým to v tomto behu vzdáme
+TRY_PAUSE_S = 5           # pauza medzi pokusmi (druhá je dvojnásobná)
+WORK_LIMIT_S = 150        # po tomto čase už nezačíname sťahovať ďalšiu snímku (beh má limit 8 minút)
+ALARM_AFTER_MIN = 60      # chyba až keď je posledná snímka staršia ako toto
+ALARM_REPEAT_MIN = 360    # a pri dlhom výpadku najviac raz za toto
+ALARM_WINDOW_MIN = 5      # behy idú každých 5 minút, takže do okna trafí jeden
 UA = "MacoExplorerRadar/1.0 (+https://macoexplorer.sk)"
 
 # Farby podľa dBZ (od, R, G, B, A). Pod 10 dBZ nič (priehľadné).
@@ -45,10 +55,33 @@ COLORS = [
 ]
 
 
-def http_get(url, timeout=30):
+def http_get(url, timeout=20):
+    """Stiahne adresu. Pri výpadku (timeout, spojenie, 5xx, 429) skúsi znova, pri 404 a podobne hneď skončí."""
     req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+    for n in range(1, TRIES + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except Exception as e:
+            if n == TRIES or (isinstance(e, urllib.error.HTTPError) and e.code < 500 and e.code != 429):
+                raise
+            print(f"pokus {n} z {TRIES} nevyšiel ({e}), skúšam znova", file=sys.stderr)
+            time.sleep(TRY_PAUSE_S * n)
+
+
+def parse_iso(s):
+    return dt.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+
+
+def give_up(reason, old, now):
+    """Nie je čo nové spracovať. Krátky výpadok = pokojný koniec, dlhý = chyba (GitHub pošle e-mail)."""
+    frames = (old or {}).get("frames") or []
+    if not frames:
+        raise SystemExit(f"{reason} V manifeste nie je žiadna snímka.")
+    age = (now - parse_iso(frames[-1]["time"])).total_seconds() / 60
+    if age >= ALARM_AFTER_MIN and (age - ALARM_AFTER_MIN) % ALARM_REPEAT_MIN < ALARM_WINDOW_MIN:
+        raise SystemExit(f"{reason} Posledná snímka je stará {age:.0f} minút.")
+    print(f"::warning::{reason} Posledná snímka je stará {age:.0f} minút, ďalší beh to skúsi znova.")
 
 
 def file_time(name):
@@ -77,8 +110,6 @@ def recent_files(now=None, hours=BACKFILL_H):
             t = file_time(name)
             if t and t >= cutoff:
                 out[t] = folder + name
-    if not out:
-        raise SystemExit("Nenašiel som žiadny HDF5 súbor radaru SHMÚ za posledné hodiny.")
     return sorted(out.items())
 
 
@@ -195,7 +226,7 @@ def update_manifest(old, new_frames, bbox, now):
     added = {f["time"] for f in new_frames}
     frames = [f for f in (old or {}).get("frames", []) if f.get("time") not in added] + list(new_frames)
     cutoff = now - dt.timedelta(hours=DELETE_AFTER_H)
-    frames = [f for f in frames if dt.datetime.strptime(f["time"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc) >= cutoff]
+    frames = [f for f in frames if parse_iso(f["time"]) >= cutoff]
     frames.sort(key=lambda f: f["time"])
     return {
         "source": "SHMÚ OpenData",
@@ -261,13 +292,20 @@ def main():
     if a.file:
         jobs = [(None, a.file)]
     else:
-        jobs = missing(recent_files(now), old)
+        files = recent_files(now)
+        if not files:
+            return give_up("Server SHMÚ neodpovedá alebo nemá nové snímky.", old, now)
+        jobs = missing(files, old)
         if not jobs:
             print("manifest je aktuálny, nič nové")
     new_frames, bbox, newest = [], None, now
+    started = time.monotonic()
     for t, src in jobs:
+        if time.monotonic() - started > WORK_LIMIT_S:
+            print("čas na tento beh sa minul, zvyšné snímky doplní ďalší", file=sys.stderr)
+            break
         try:
-            raw = open(src, "rb").read() if a.file else http_get(src, timeout=60)
+            raw = open(src, "rb").read() if a.file else http_get(src, timeout=30)
             when, key, body, bbox = render(raw, a.format)
         except Exception as e:  # jeden pokazený súbor nesmie zastaviť ostatné
             print(f"preskakujem {src}: {e}", file=sys.stderr)
@@ -276,7 +314,9 @@ def main():
         new_frames.append({"time": iso(when), "url": f"{base}/{key}"})
         newest = max(newest, when)
     if jobs and not new_frames:
-        raise SystemExit("Žiadny snímok sa nepodarilo spracovať.")
+        if a.file:
+            raise SystemExit("Snímku sa nepodarilo spracovať.")
+        return give_up("Žiadnu novú snímku sa nepodarilo spracovať.", old, now)
 
     m = update_manifest(old, new_frames, bbox, newest)
     if new_frames or old is None:
